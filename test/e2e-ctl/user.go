@@ -25,18 +25,18 @@ func createUserCredsForAccount(ctx context.Context, log logger, namespace, accou
 		return natsUserCreds{}, err
 	}
 
-	accountRootSeed, err := getAccountRootSeed(ctx, namespace, accountName, accountID)
+	accountSigningSeed, err := getAccountSigningSeed(ctx, namespace, accountName, accountID)
 	if err != nil {
 		return natsUserCreds{}, err
 	}
 
-	return createUserCreds(accountID, accountRootSeed)
+	return createUserCreds(accountID, accountSigningSeed)
 }
 
-func createUserCreds(accountID string, accountRootSeed string) (natsUserCreds, error) {
-	accountKeyPair, err := nkeys.FromSeed([]byte(accountRootSeed))
+func createUserCreds(accountID string, accountSigningSeed string) (natsUserCreds, error) {
+	accountKeyPair, err := nkeys.FromSeed([]byte(accountSigningSeed))
 	if err != nil {
-		return natsUserCreds{}, fmt.Errorf("build account key pair from root seed: %w", err)
+		return natsUserCreds{}, fmt.Errorf("build account key pair from signing seed: %w", err)
 	}
 
 	userKeyPair, err := nkeys.CreateUser()
