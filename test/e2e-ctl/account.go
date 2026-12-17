@@ -310,25 +310,27 @@ func getAccountID(ctx context.Context, namespace, accountName string) (string, e
 	return accountID, nil
 }
 
-func getAccountRootSeed(ctx context.Context, namespace, accountName, accountID string) (string, error) {
-	rootSeedB64, err := kubectl(ctx,
+// getAccountSigningSeed returns the account signing key seed. User JWTs must be issued by a signing key,
+// not the account identity key, so the helper also works with strict signing key usage.
+func getAccountSigningSeed(ctx context.Context, namespace, accountName, accountID string) (string, error) {
+	signSeedB64, err := kubectl(ctx,
 		"get", "secret",
 		"-n", namespace,
-		"-l", fmt.Sprintf("account.nauth.io/id=%s,nauth.io/secret-type=account-root", accountID),
+		"-l", fmt.Sprintf("account.nauth.io/id=%s,nauth.io/secret-type=account-sign", accountID),
 		"-o", "jsonpath={.items[0].data.default}",
 	)
 	if err != nil {
-		return "", fmt.Errorf("resolve account root seed secret for %s/%s: %w", namespace, accountName, err)
+		return "", fmt.Errorf("resolve account signing seed secret for %s/%s: %w", namespace, accountName, err)
 	}
-	if rootSeedB64 == "" {
-		return "", fmt.Errorf("account root seed secret is missing for %s/%s", namespace, accountName)
+	if signSeedB64 == "" {
+		return "", fmt.Errorf("account signing seed secret is missing for %s/%s", namespace, accountName)
 	}
 
-	rootSeed, err := base64.StdEncoding.DecodeString(rootSeedB64)
+	signSeed, err := base64.StdEncoding.DecodeString(signSeedB64)
 	if err != nil {
-		return "", fmt.Errorf("decode account root seed for %s/%s: %w", namespace, accountName, err)
+		return "", fmt.Errorf("decode account signing seed for %s/%s: %w", namespace, accountName, err)
 	}
-	return string(rootSeed), nil
+	return string(signSeed), nil
 }
 
 func getNatsCluster(ctx context.Context, namespace, name string) (*v1alpha1.NatsCluster, error) {

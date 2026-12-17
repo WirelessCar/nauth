@@ -8,10 +8,12 @@ import (
 	"time"
 
 	"github.com/WirelessCar/nauth/internal/domain"
+	"github.com/WirelessCar/nauth/internal/ports/outbound"
 	"github.com/WirelessCar/nauth/internal/testutil"
 	"github.com/nats-io/jwt/v2"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nkeys"
 	"github.com/stretchr/testify/require"
 )
 
@@ -381,23 +383,45 @@ func TestAccountClient_ConnectToDeletedAccount_ShouldReportAuthorizationFailureO
 	require.Empty(t, accountJWT)
 	require.NoError(t, (&connection{conn: sysConn}).DeleteAccountJWT(deleteJWT))
 
-	userKey := testutil.CreateNatsTestUserKey()
-	userClaims := jwt.NewUserClaims(userKey.PublicKey)
-	userClaims.IssuerAccount = account.key.PublicKey
-	userClaims.Expires = time.Now().Add(30 * time.Second).Unix()
-	userClaims.Permissions = jwt.Permissions{
-		Pub: jwt.Permission{Allow: jwt.StringList{"$JS.API.>"}},
-		Sub: jwt.Permission{Allow: jwt.StringList{"_INBOX.>"}},
-	}
-	userJWT, err := userClaims.Encode(account.key.Key)
-	require.NoError(t, err)
-	userCredsBytes, err := jwt.FormatUserConfig(userJWT, userKey.Seed)
-	require.NoError(t, err)
-	userCreds, err := domain.NewNatsUserCreds(userCredsBytes)
-	require.NoError(t, err)
-	accountConn, err := NewAccountClient(ClientOptions{}).Connect(server.ClientURL(), nil, *userCreds)
+	userCreds := newJetStreamLookupCreds(t, account, account.key.Key)
+	accountConn, err := NewAccountClient(ClientOptions{}).Connect(server.ClientURL(), nil, userCreds)
 	require.NoError(t, err)
 	defer accountConn.Disconnect()
+	requireAuthorizationViolation(t, server, accountConn)
+}
+
+// Regression for https://github.com/WirelessCar/nauth/issues/454: with strict signing key usage,
+// the pre-deletion stream lookup must authenticate with credentials issued by the account signing key.
+func TestAccountClient_ListAccountStreams_ShouldSucceedWithSigningKeyCreds_WhenOperatorRequiresSigningKeys(t *testing.T) {
+	op := newStrictOperator(t)
+	account := newAccount(t, op, nil)
+	server, sysConn := runServer(t, op)
+	require.NoError(t, applyAccountJWT(t, server, sysConn, account))
+
+	accountConn, err := NewAccountClient(ClientOptions{}).Connect(server.ClientURL(), nil, newJetStreamLookupCreds(t, account, account.signKey.Key))
+	require.NoError(t, err)
+	defer accountConn.Disconnect()
+
+	names, err := accountConn.ListAccountStreams()
+	require.NoError(t, err)
+	require.Empty(t, names)
+}
+
+// Guards the test above: it only proves something if the server really rejects identity-key creds.
+func TestAccountClient_ListAccountStreams_ShouldRejectIdentityKeyCreds_WhenOperatorRequiresSigningKeys(t *testing.T) {
+	op := newStrictOperator(t)
+	account := newAccount(t, op, nil)
+	server, sysConn := runServer(t, op)
+	require.NoError(t, applyAccountJWT(t, server, sysConn, account))
+
+	accountConn, err := NewAccountClient(ClientOptions{}).Connect(server.ClientURL(), nil, newJetStreamLookupCreds(t, account, account.key.Key))
+	require.NoError(t, err)
+	defer accountConn.Disconnect()
+	requireAuthorizationViolation(t, server, accountConn)
+}
+
+func requireAuthorizationViolation(t *testing.T, server *natsserver.Server, accountConn outbound.NatsAccountConnection) {
+	t.Helper()
 	accountNatsConn := accountConn.(*connection)
 	require.Eventually(t, func() bool {
 		return errors.Is(accountNatsConn.conn.LastError(), nats.ErrAuthorization)
@@ -464,26 +488,64 @@ func TestConnection_LookupAccountState_ShouldReturnInvalidImportAfterExportIsRem
 
 type operator struct {
 	rootKey testutil.NatsTestOperatorKey
+	// signKey is set for operators with strict signing key usage. Account JWTs are then issued by
+	// this key, and every account gets a signing key that issues its user JWTs.
+	signKey *testutil.NatsTestOperatorKey
 	claims  *jwt.OperatorClaims
 }
 
 func newOperator(t *testing.T) operator {
 	t.Helper()
+	return mintOperator(t, false)
+}
+
+// newStrictOperator mirrors `nsc add operator --require-signing-keys`.
+func newStrictOperator(t *testing.T) operator {
+	t.Helper()
+	return mintOperator(t, true)
+}
+
+func mintOperator(t *testing.T, strict bool) operator {
+	t.Helper()
 	opKey := testutil.CreateNatsTestOperatorKey()
 	claims := jwt.NewOperatorClaims(opKey.PublicKey)
+	var signKey *testutil.NatsTestOperatorKey
+	if strict {
+		key := testutil.CreateNatsTestOperatorKey()
+		signKey = &key
+		claims.SigningKeys.Add(key.PublicKey)
+		claims.StrictSigningKeyUsage = true
+	}
 	operatorJWT, err := claims.Encode(opKey.Key)
 	require.NoError(t, err)
 	decodedClaims, err := jwt.DecodeOperatorClaims(operatorJWT)
 	require.NoError(t, err)
 	return operator{
 		rootKey: opKey,
+		signKey: signKey,
 		claims:  decodedClaims,
 	}
 }
 
+func (o operator) accountIssuer() nkeys.KeyPair {
+	if o.signKey != nil {
+		return o.signKey.Key
+	}
+	return o.rootKey.Key
+}
+
 type account struct {
 	key testutil.NatsTestAccountKey
-	jwt string
+	// signKey is the account signing key, set when the operator uses strict signing key usage.
+	signKey *testutil.NatsTestAccountKey
+	jwt     string
+}
+
+func (a account) userIssuer() nkeys.KeyPair {
+	if a.signKey != nil {
+		return a.signKey.Key
+	}
+	return a.key.Key
 }
 
 func newAccount(t *testing.T, operator operator, configure func(accPubKey string, claims *jwt.AccountClaims)) account {
@@ -495,14 +557,21 @@ func newAccount(t *testing.T, operator operator, configure func(accPubKey string
 func newAccountWithKey(t *testing.T, operator operator, key testutil.NatsTestAccountKey, configure func(accPubKey string, claims *jwt.AccountClaims)) account {
 	t.Helper()
 	claims := jwt.NewAccountClaims(key.PublicKey)
+	var signKey *testutil.NatsTestAccountKey
+	if operator.signKey != nil {
+		accountSignKey := testutil.CreateNatsTestAccountKey()
+		signKey = &accountSignKey
+		claims.SigningKeys.Add(accountSignKey.PublicKey)
+	}
 	if configure != nil {
 		configure(key.PublicKey, claims)
 	}
-	accountJWT, err := claims.Encode(operator.rootKey.Key)
+	accountJWT, err := claims.Encode(operator.accountIssuer())
 	require.NoError(t, err)
 	return account{
-		key: key,
-		jwt: accountJWT,
+		key:     key,
+		signKey: signKey,
+		jwt:     accountJWT,
 	}
 }
 
@@ -511,11 +580,32 @@ func newUserCreds(t *testing.T, account account) []byte {
 	user := testutil.CreateNatsTestUserKey()
 	claims := jwt.NewUserClaims(user.PublicKey)
 	claims.IssuerAccount = account.key.PublicKey
-	userJWT, err := claims.Encode(account.key.Key)
+	userJWT, err := claims.Encode(account.userIssuer())
 	require.NoError(t, err)
 	creds, err := jwt.FormatUserConfig(userJWT, user.Seed)
 	require.NoError(t, err)
 	return creds
+}
+
+// newJetStreamLookupCreds builds the same short-lived credentials that the account manager uses
+// to list an account's streams before deletion, issued by the given key.
+func newJetStreamLookupCreds(t *testing.T, account account, issuer nkeys.KeyPair) domain.NatsUserCreds {
+	t.Helper()
+	userKey := testutil.CreateNatsTestUserKey()
+	userClaims := jwt.NewUserClaims(userKey.PublicKey)
+	userClaims.IssuerAccount = account.key.PublicKey
+	userClaims.Expires = time.Now().Add(30 * time.Second).Unix()
+	userClaims.Permissions = jwt.Permissions{
+		Pub: jwt.Permission{Allow: jwt.StringList{"$JS.API.>"}},
+		Sub: jwt.Permission{Allow: jwt.StringList{"_INBOX.>"}},
+	}
+	userJWT, err := userClaims.Encode(issuer)
+	require.NoError(t, err)
+	userCredsBytes, err := jwt.FormatUserConfig(userJWT, userKey.Seed)
+	require.NoError(t, err)
+	userCreds, err := domain.NewNatsUserCreds(userCredsBytes)
+	require.NoError(t, err)
+	return *userCreds
 }
 
 func newActivationToken(t *testing.T, exporterSignKey testutil.NatsTestAccountKey, importerPubKey string, subject string, exportType jwt.ExportType) string {

@@ -615,7 +615,7 @@ func (a *AccountManager) Delete(ctx context.Context, reference nauth.AccountRefe
 }
 
 func (a *AccountManager) listAccountStreams(cluster nauth.ClusterTarget, accountSecrets *Secrets, accountID string) ([]string, error) {
-	tempUserCreds, err := createTempJetStreamCreds(accountID, accountSecrets.Root)
+	tempUserCreds, err := createTempJetStreamCreds(accountID, accountSecrets.Sign)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temporary account JetStream credentials: %w", err)
 	}
@@ -633,7 +633,10 @@ func (a *AccountManager) listAccountStreams(cluster nauth.ClusterTarget, account
 	return streamNames, nil
 }
 
-func createTempJetStreamCreds(accountID string, accountKeyPair nkeys.KeyPair) (*domain.NatsUserCreds, error) {
+// createTempJetStreamCreds mints short-lived user credentials for the account's JetStream API.
+// The JWT must be issued by an account signing key, never the account identity key: operators
+// with strict signing key usage reject user JWTs that the identity key signs directly.
+func createTempJetStreamCreds(accountID string, accountSigningKey nkeys.KeyPair) (*domain.NatsUserCreds, error) {
 	userKeyPair, _ := nkeys.CreateUser()
 	userPublicKey, _ := userKeyPair.PublicKey()
 	userSeed, _ := userKeyPair.Seed()
@@ -650,7 +653,7 @@ func createTempJetStreamCreds(accountID string, accountKeyPair nkeys.KeyPair) (*
 		},
 	}
 
-	userJWT, err := claims.Encode(accountKeyPair)
+	userJWT, err := claims.Encode(accountSigningKey)
 	if err != nil {
 		return nil, fmt.Errorf("sign temporary user JWT: %w", err)
 	}
