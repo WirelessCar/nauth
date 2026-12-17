@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.2 (2026-12-17)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### Maintenance
+* fix(account): sign JetStream lookup creds with account signing key by @mkm29 in https://github.com/WirelessCar/nauth/pull/459
+
+
+**Full Changelog**: https://github.com/WirelessCar/nauth/compare/v0.8.1...v0.8.2
+
 ## 0.8.1 (2026-11-26)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
