@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: '26.13.1'
+          node-version: '26.15.1'
       - run: node --check .github/actions/label-breaking-change/index.cjs
       - run: node --test .github/actions/label-breaking-change/index.test.cjs
 
